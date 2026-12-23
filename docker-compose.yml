@@ -6,10 +6,8 @@ services:
     stdin_open: true
     tty: true
 
-    ports:
-      - "7000:7000"
-
     expose:
+      - "7000"
       - "22222"
 
     volumes:
@@ -21,14 +19,13 @@ services:
     restart: unless-stopped
 
     ports:
-      - "6789:6789"
+      - "127.0.0.1:6789:6789"
 
     volumes:
       - opend-state:/root/.com.moomoo.OpenD/F3CNN:ro
 
     depends_on:
       - opend
-
 
   cerebro:
     build: ./cerebro
@@ -51,14 +48,13 @@ services:
     depends_on:
       - opend
 
-
   cerebroui:
     build: ./cerebroui
     container_name: cerebroui
     restart: unless-stopped
 
     ports:
-      - "7100:7100"
+      - "127.0.0.1:7100:7100"
 
     depends_on:
       - cerebro
