@@ -1,5 +1,8 @@
 """Lifecycle helpers for read-only broker maintenance (no order submission)."""
+import json
 import logging
+import subprocess
+import sys
 import socket
 import threading
 import time
@@ -32,6 +35,101 @@ def broker_port_ready(host, port):
         return False
 
 
+def query_broker_status(host, port, *, timeout=8):
+    """Isolate SDK initialization: its synchronous constructor can hang before login.
+
+    Only a read-only global state request runs in the child, never an order.
+    subprocess.run kills and reaps the child on timeout.
+    """
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "app.services.broker_status_probe", host, str(port)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            timeout=timeout, check=True,
+        )
+        for line in reversed(result.stdout.splitlines()):
+            if line.startswith("BROKER_STATUS "):
+                status = json.loads(line[len("BROKER_STATUS "):])
+                if isinstance(status, dict) and status.get("connected") is True:
+                    return status
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
+class BrokerReadiness:
+    """One bounded, read-only probe loop; callers never wait on the SDK."""
+
+    def __init__(self, host, port, *, probe=query_broker_status,
+                 listener=broker_port_ready, interval=10, max_age=30):
+        self.host = host
+        self.port = port
+        self.probe = probe
+        self.listener = listener
+        self.interval = interval
+        self.max_age = max_age
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.thread = None
+        self._status = None
+        self._updated = 0
+
+    def start(self):
+        if self.thread and self.thread.is_alive():
+            raise RuntimeError("Broker readiness loop is already running")
+        with self.lock:
+            self._status = None
+            self._updated = 0
+        self.stop_event.clear()
+        self.thread = threading.Thread(target=self._run, name="broker-readiness", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        last = None
+        while not self.stop_event.is_set():
+            status = None
+            try:
+                if self.listener(self.host, self.port):
+                    status = self.probe(self.host, self.port)
+            except Exception:
+                logger.debug("Broker readiness probe failed", exc_info=True)
+            with self.lock:
+                self._status = status
+                self._updated = time.monotonic()
+            state = (bool(status and status.get("quote_server")),
+                     bool(status and status.get("trade_server")))
+            if state != last:
+                logger.info("OpenD authentication: quote=%s trade=%s", *state)
+                last = state
+            if self.stop_event.wait(self.interval):
+                return
+
+    def status(self):
+        with self.lock:
+            if (not self.stop_event.is_set() and self._status is not None
+                    and time.monotonic() - self._updated <= self.max_age):
+                return dict(self._status)
+        return {
+            "connected": False, "quote_server": False, "trade_server": False,
+            "program_status": "Waiting for OpenD login",
+        }
+
+    def quote_ready(self):
+        return self.status().get("quote_server") is True
+
+    def trade_ready(self):
+        return self.status().get("trade_server") is True
+
+    def stop(self, timeout=10):
+        self.stop_event.set()
+        if self.thread:
+            self.thread.join(timeout)
+            if self.thread.is_alive():
+                logger.warning("Broker readiness probe still stopping")
+                return False
+        return True
+
+
 class BrokerWorkers:
     """Track read-only maintenance workers and interrupt their retry waits."""
 
@@ -47,22 +145,23 @@ class BrokerWorkers:
             raise RuntimeError("Broker maintenance workers are already running")
         self.stop_event.clear()
         self.threads = []
-        for name, job, interval in jobs:
+        for name, job, interval, *checks in jobs:
+            ready = checks[0] if checks else self.ready
             thread = threading.Thread(
-                target=self._run, args=(name, job, interval),
+                target=self._run, args=(name, job, interval, ready),
                 name=name, daemon=True,
             )
             self.threads.append(thread)
             thread.start()
 
-    def _run(self, name, job, interval):
+    def _run(self, name, job, interval, ready):
         delay = self.retry_initial
         waiting = False
         while not self.stop_event.is_set():
             try:
-                if not self.ready():
+                if not ready():
                     if not waiting:
-                        logger.info("%s waiting for OpenD API listener", name)
+                        logger.info("%s waiting for OpenD authentication", name)
                     waiting = True
                 elif not self.stop_event.is_set():
                     job()
