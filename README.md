@@ -27,6 +27,28 @@ Rebuild/redeploy the stack to apply changes. Backend and UI changes require rebu
 
 Keep the `cerebro-data` and `opend-state` volumes when redeploying.
 
+### Startup and shutdown
+
+- OpenD health checks the control listener on TCP 22222 without opening a login session. Cerebro waits for that listener, **not** for authenticated broker access. Login UI can start while OpenD is starting.
+- CerebroUI waits for Cerebro's HTTP `/health` endpoint. Health is application liveness, not permission to trade. Broker login and trading readiness are reported separately by `/system/status`.
+- Read-only broker maintenance waits for the API listener and backs off when it is unavailable. The login terminal retries connections when OpenD is starting.
+- Stop the entire stack using Compose/Portainer rather than killing individual containers. Compose stops dependants first; OpenD receives its documented `exit` control command with SIGTERM as a fallback. Grace periods are bounded.
+- If OpenD is **recreated** separately, recreate Cerebro with it using Compose (it shares OpenD's network namespace). Dependency restart propagation applies to Compose-managed operations, not arbitrary Docker Engine restarts. A health check alone does not automatically restart unhealthy containers.
+- Before stopping a live deployment, wait for active execution jobs to finish. A container shutdown does not cancel broker-side orders. After restarting, reconcile orders with the broker before manually retrying any interrupted submission.
+
+For a smoke test with no live order activity:
+
+```sh
+docker compose up -d --build --wait --wait-timeout 180
+docker compose ps
+curl -fsS http://127.0.0.1:6789/health
+curl -fsS http://127.0.0.1:7100/api/health
+docker compose stop
+docker compose ps -a
+```
+
+Expected: healthy HTTP services before broker login; no exit code 137 during normal shutdown. An OpenD build that does not honour the exit command may still need the SIGTERM fallback. Inspect container logs and OOM status if any service is force-killed.
+
 ## Configuration and trading mode
 
 Configure OpenAI and Alpaca credentials in **Settings → API KEYS**. Existing `OPENAI_API_KEY` environment configuration remains supported. Models and reasoning settings are separate under **AI & Models**.

@@ -3,6 +3,18 @@ services:
     build: .
     container_name: moomoo-opend
     restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+
+    # The control listener starts before broker authentication. Never gate
+    # login on the authenticated SDK port (11111).
+    healthcheck:
+      test: ["CMD-SHELL", "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | awk '$$2 ~ /:56CE$/ && $$4 == \"0A\" { found=1 } END { exit !found }'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
     stdin_open: true
     tty: true
 
@@ -17,6 +29,15 @@ services:
     build: ./login-ui
     container_name: moomoo-opend-login
     restart: unless-stopped
+    init: true
+    stop_grace_period: 15s
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6789/health', timeout=2).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
     ports:
       - "127.0.0.1:6789:6789"
@@ -25,12 +46,24 @@ services:
       - opend-state:/root/.com.moomoo.OpenD/F3CNN:ro
 
     depends_on:
-      - opend
+      opend:
+        condition: service_started
+        restart: true
 
   cerebro:
     build: ./cerebro
     container_name: cerebro
     restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+
+    # API liveness, not trading readiness: the login flow must remain usable.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7000/health', timeout=2).close()"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
 
     network_mode: "service:opend"
 
@@ -46,18 +79,30 @@ services:
       - cerebro-data:/data
 
     depends_on:
-      - opend
+      opend:
+        condition: service_healthy
+        restart: true
 
   cerebroui:
     build: ./cerebroui
     container_name: cerebroui
     restart: unless-stopped
+    stop_grace_period: 15s
+
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7100/"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
     ports:
       - "127.0.0.1:7100:7100"
 
     depends_on:
-      - cerebro
+      cerebro:
+        condition: service_healthy
+        restart: true
 
 volumes:
   cerebro-data:

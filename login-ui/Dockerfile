@@ -5,8 +5,7 @@ WORKDIR /app
 RUN pip install --no-cache-dir \
     flask \
     flask-sock \
-    simple-websocket \
-    moomoo-api
+    simple-websocket
 
 COPY app.py .
 

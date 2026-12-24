@@ -1,6 +1,7 @@
 from flask import Flask, render_template_string, send_file, jsonify, make_response
 from flask_sock import Sock
-from moomoo import OpenQuoteContext, RET_OK
+from werkzeug.serving import make_server
+import signal
 import socket
 import threading
 import os
@@ -18,7 +19,6 @@ def disable_cache(response):
     return response
 
 OPEND_HOST = "opend"
-OPEND_API_PORT = 11111
 OPEND_TELNET_PORT = 22222
 CAPTCHA = "/root/.com.moomoo.OpenD/F3CNN/PicVerifyCode.png"
 
@@ -527,7 +527,15 @@ def index():
 
 @sock.route("/ws")
 def terminal_ws(ws):
-    conn = socket.create_connection((OPEND_HOST, OPEND_TELNET_PORT), timeout=10)
+    try:
+        conn = socket.create_connection((OPEND_HOST, OPEND_TELNET_PORT), timeout=3)
+    except OSError:
+        # The browser reconnects automatically while OpenD starts.
+        try:
+            ws.send("\r\nWaiting for OpenD control listener...\r\n")
+        except Exception:
+            pass
+        return
     conn.settimeout(0.5)
     closed = threading.Event()
 
@@ -548,13 +556,17 @@ def terminal_ws(ws):
         finally:
             closed.set()
 
-    threading.Thread(target=reader, daemon=True).start()
+    reader_thread = threading.Thread(target=reader, daemon=True)
+    reader_thread.start()
 
     try:
         while not closed.is_set():
-            message = ws.receive()
+            message = ws.receive(timeout=0.5)
             if message is None:
-                break
+                # None can also indicate a receive timeout.
+                if not ws.connected:
+                    break
+                continue
 
             conn.sendall((message + "\r\n").encode())
 
@@ -564,9 +576,16 @@ def terminal_ws(ws):
     finally:
         closed.set()
         try:
-            conn.close()
-        except Exception:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
             pass
+        conn.close()
+        reader_thread.join(timeout=1)
+
+
+@app.route("/health")
+def health():
+    return jsonify(status="UP")
 
 
 @app.route("/api-status")
@@ -629,4 +648,21 @@ def captcha():
     return response
 
 
-app.run(host="0.0.0.0", port=6789, threaded=True)
+def serve():
+    server = make_server("0.0.0.0", 6789, app, threaded=True)
+
+    def stop(signum, frame):
+        # Werkzeug's shutdown() must run on another thread. Unwinding the
+        # serving loop here avoids deadlocking the signal handler.
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    serve()
