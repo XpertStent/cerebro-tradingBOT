@@ -20,8 +20,13 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Compile Cerebro Python
-        run: python -m compileall -q cerebro/app
+      - name: Validate Compose and OpenD entrypoint
+        run: |
+          OPENAI_API_KEY=ci-placeholder docker compose config --quiet
+          bash -n entrypoint.sh
+
+      - name: Compile Cerebro Python and login UI
+        run: python -m compileall -q cerebro/app login-ui
 
       - name: Install backend dependencies
         run: python -m pip install -r cerebro/requirements.txt

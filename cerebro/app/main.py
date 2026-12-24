@@ -1,10 +1,16 @@
 import logging
-import threading
 
 from fastapi import FastAPI
+from moomoo import SysConfig
+
+# SDK-created non-daemon threads can otherwise prevent process termination
+# when a context is blocked during startup or shutdown. Normal context close
+# calls are still required and unchanged.
+SysConfig.set_all_thread_daemon(True)
 
 from app.config import config
 from app.services.opend import opend
+from app.services.broker_lifecycle import BrokerWorkers, broker_port_ready
 from app.services.market_data import market_data
 from app.services.settings import settings
 from app.services.trading import trading
@@ -76,7 +82,7 @@ def root():
 
 
 @app.get("/health", tags=["System"])
-def health():
+async def health():
     return {"service": NAME, "status": "UP"}
 
 
@@ -86,6 +92,22 @@ def system_status():
     trading_mode = str(settings.get("trading.mode") or "paper").upper()
 
     try:
+        if not broker_port_ready(opend.host, opend.port):
+            return {
+                "service": NAME,
+                "status": "WAITING",
+                "opend": {
+                    "connected": False,
+                    "quote_server": False,
+                    "program_status": "Waiting for OpenD login",
+                },
+                "trading": {
+                    "enabled": trading_enabled,
+                    "mode": trading_mode,
+                    "status": "ATTENTION",
+                    "ready": False,
+                },
+            }
         opend_status = opend.get_status()
         quote_ready = opend_status["quote_server"]
         data_configuration = market_data.configuration()
@@ -137,39 +159,19 @@ def system_status():
         }
 
 
-_history_stop = threading.Event()
-_history_thread = None
+_broker_workers = BrokerWorkers(lambda: broker_port_ready(opend.host, opend.port))
 
 
 @app.on_event("startup")
 def start_broker_history_refresh():
-    global _history_thread
-    _history_stop.clear()
-
-    def refresh():
-        while not _history_stop.is_set():
-            try:
-                trading.get_orders()
-            except Exception:
-                logging.getLogger(__name__).warning("OpenD order history refresh unavailable; retrying in 10 minutes")
-            if _history_stop.wait(600):
-                break
-
-    _history_thread = threading.Thread(target=refresh, name="broker-history", daemon=True)
-    _history_thread.start()
-
-    def warm_symbol_catalog():
-        try:
-            # Load the catalog using a small query; results are discarded.
-            opend.search_symbols("a", markets=["US"], limit=1)
-        except Exception:
-            logging.getLogger(__name__).warning("OpenD symbol catalog warmup unavailable")
-
-    threading.Thread(target=warm_symbol_catalog, name="symbol-catalog", daemon=True).start()
+    logging.getLogger(__name__).info("Starting broker maintenance workers")
+    _broker_workers.start([
+        ("broker-history", trading.get_orders, 600),
+        ("symbol-catalog", lambda: opend.search_symbols("a", markets=["US"], limit=1), None),
+    ])
 
 
 @app.on_event("shutdown")
 def stop_broker_history_refresh():
-    _history_stop.set()
-    if _history_thread:
-        _history_thread.join(timeout=2)
+    logging.getLogger(__name__).info("Stopping broker maintenance workers")
+    _broker_workers.stop(timeout=10)
