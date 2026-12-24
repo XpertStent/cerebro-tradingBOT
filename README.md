@@ -31,8 +31,8 @@ Keep the `cerebro-data` and `opend-state` volumes when redeploying.
 
 - OpenD health checks the control listener on TCP 22222 without opening a login session. Cerebro waits for that listener, **not** for authenticated broker access. Login UI can start while OpenD is starting.
 - CerebroUI waits for Cerebro's HTTP `/health` endpoint. Health is application liveness, not permission to trade. Broker login and trading readiness are reported separately by `/system/status`.
-- Read-only broker maintenance waits for the API listener and backs off when it is unavailable. The login terminal retries connections when OpenD is starting.
-- Stop the entire stack using Compose/Portainer rather than killing individual containers. Compose stops dependants first; OpenD receives its documented `exit` control command with SIGTERM as a fallback. Grace periods are bounded.
+- Read-only broker maintenance waits for authenticated quote/trade server readiness, not merely the API listener. One bounded subprocess probes global state, caches the result, and backs off from opening further SDK sessions until the next scheduled check. `/system/status` returns `WAITING` with reason `WAITING_FOR_LOGIN` while quotes are unavailable. The login terminal retries connections when OpenD is starting.
+- Use Compose stack-level operations rather than Portainer's multi-select container Start/Stop buttons: individual Docker Engine requests do not honour Compose dependency ordering. Start OpenD before Cerebro and stop Cerebro before OpenD if operating individually. Compose stops dependants first; OpenD receives its documented `exit` control command with SIGTERM as a fallback. Grace periods are bounded.
 - If OpenD is **recreated** separately, recreate Cerebro with it using Compose (it shares OpenD's network namespace). Dependency restart propagation applies to Compose-managed operations, not arbitrary Docker Engine restarts. A health check alone does not automatically restart unhealthy containers.
 - Before stopping a live deployment, wait for active execution jobs to finish. A container shutdown does not cancel broker-side orders. After restarting, reconcile orders with the broker before manually retrying any interrupted submission.
 
@@ -47,7 +47,7 @@ docker compose stop
 docker compose ps -a
 ```
 
-Expected: healthy HTTP services before broker login; no exit code 137 during normal shutdown. An OpenD build that does not honour the exit command may still need the SIGTERM fallback. Inspect container logs and OOM status if any service is force-killed.
+Expected: healthy HTTP services before broker login; no exit code 137 during normal shutdown. Exit 143 indicates SIGTERM and is not by itself a failure; check logs for unfinished requests. An OpenD build that does not honour the exit command may still need the SIGTERM fallback. Inspect container logs and OOM status if any service is force-killed.
 
 ## Configuration and trading mode
 

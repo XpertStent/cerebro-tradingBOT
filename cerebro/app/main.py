@@ -10,7 +10,7 @@ SysConfig.set_all_thread_daemon(True)
 
 from app.config import config
 from app.services.opend import opend
-from app.services.broker_lifecycle import BrokerWorkers, broker_port_ready
+from app.services.broker_lifecycle import BrokerReadiness, BrokerWorkers
 from app.services.market_data import market_data
 from app.services.settings import settings
 from app.services.trading import trading
@@ -92,15 +92,13 @@ def system_status():
     trading_mode = str(settings.get("trading.mode") or "paper").upper()
 
     try:
-        if not broker_port_ready(opend.host, opend.port):
+        opend_status = _broker_readiness.status()
+        if not opend_status["quote_server"]:
             return {
                 "service": NAME,
                 "status": "WAITING",
-                "opend": {
-                    "connected": False,
-                    "quote_server": False,
-                    "program_status": "Waiting for OpenD login",
-                },
+                "reason": "WAITING_FOR_LOGIN",
+                "opend": opend_status,
                 "trading": {
                     "enabled": trading_enabled,
                     "mode": trading_mode,
@@ -108,13 +106,14 @@ def system_status():
                     "ready": False,
                 },
             }
-        opend_status = opend.get_status()
         quote_ready = opend_status["quote_server"]
         data_configuration = market_data.configuration()
         data_status = "READY" if quote_ready else "WAITING"
         if data_configuration["provider"] == "alpaca":
             data_status = "CONFIGURED" if settings.get("alpaca.api_key") and settings.get("alpaca.secret_key") else "CREDENTIALS_REQUIRED"
-        trading_state = trading.trading_status(refresh=False)
+        trading_state = (trading.trading_status(refresh=False)
+                         if opend_status.get("trade_server") else
+                         {"ready": False, "error": "Waiting for OpenD trade server login"})
         trading_ready = bool(trading_state.get("ready"))
 
         return {
@@ -159,14 +158,16 @@ def system_status():
         }
 
 
-_broker_workers = BrokerWorkers(lambda: broker_port_ready(opend.host, opend.port))
+_broker_readiness = BrokerReadiness(opend.host, opend.port)
+_broker_workers = BrokerWorkers(_broker_readiness.quote_ready)
 
 
 @app.on_event("startup")
 def start_broker_history_refresh():
     logging.getLogger(__name__).info("Starting broker maintenance workers")
+    _broker_readiness.start()
     _broker_workers.start([
-        ("broker-history", trading.get_orders, 600),
+        ("broker-history", trading.get_orders, 600, _broker_readiness.trade_ready),
         ("symbol-catalog", lambda: opend.search_symbols("a", markets=["US"], limit=1), None),
     ])
 
@@ -174,4 +175,5 @@ def start_broker_history_refresh():
 @app.on_event("shutdown")
 def stop_broker_history_refresh():
     logging.getLogger(__name__).info("Stopping broker maintenance workers")
+    _broker_readiness.stop(timeout=10)
     _broker_workers.stop(timeout=10)

@@ -7,10 +7,11 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "cerebro"))
-from app.services.broker_lifecycle import BrokerWorkers, broker_port_ready
+from app.services.broker_lifecycle import BrokerReadiness, BrokerWorkers, broker_port_ready, query_broker_status
 
 
 class BrokerLifecycleTests(unittest.TestCase):
@@ -69,6 +70,51 @@ class BrokerLifecycleTests(unittest.TestCase):
         finally:
             release.set()
             self.assertEqual(workers.stop(timeout=1), [])
+
+    def test_listening_is_not_authenticated_and_recovers(self):
+        authenticated = threading.Event()
+        trade_authenticated = threading.Event()
+        quote_job, trade_job = threading.Event(), threading.Event()
+        def probe(host, port):
+            return {"connected": True, "quote_server": authenticated.is_set(),
+                    "trade_server": trade_authenticated.is_set(), "program_status": "TEST"}
+
+        readiness = BrokerReadiness("127.0.0.1", 11111, probe=probe,
+                                    listener=lambda *_: True, interval=0.01)
+        workers = BrokerWorkers(readiness.quote_ready, retry_initial=0.01, retry_max=0.03)
+        readiness.start()
+        workers.start([("quotes", quote_job.set, None),
+                       ("history", trade_job.set, None, readiness.trade_ready)])
+        try:
+            self.assertFalse(quote_job.wait(0.05))
+            self.assertFalse(trade_job.is_set())
+            authenticated.set()
+            self.assertTrue(quote_job.wait(1))
+            self.assertFalse(trade_job.is_set())
+            trade_authenticated.set()
+            self.assertTrue(trade_job.wait(1))
+            authenticated.clear()
+            trade_authenticated.clear()
+            deadline = time.monotonic() + 1
+            while readiness.quote_ready() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(readiness.quote_ready())
+            self.assertFalse(readiness.trade_ready())
+        finally:
+            self.assertTrue(readiness.stop())
+            self.assertEqual(workers.stop(), [])
+        self.assertFalse(readiness.quote_ready())
+
+    def test_probe_timeout_is_not_ready(self):
+        with patch("app.services.broker_lifecycle.subprocess.run",
+                   side_effect=subprocess.TimeoutExpired("probe", 8)):
+            self.assertIsNone(query_broker_status("127.0.0.1", 11111))
+
+    def test_probe_parses_only_explicit_status(self):
+        result = subprocess.CompletedProcess([], 0, stdout=
+            'SDK log\nBROKER_STATUS {"connected":true,"quote_server":true,"trade_server":false}\n')
+        with patch("app.services.broker_lifecycle.subprocess.run", return_value=result):
+            self.assertEqual(query_broker_status("127.0.0.1", 11111)["trade_server"], False)
 
     def test_listener_probe(self):
         with socket.socket() as listener:
